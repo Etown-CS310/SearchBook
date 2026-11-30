@@ -24,12 +24,24 @@ onAuthStateChanged(auth, async (user) => {
     }
 });
 
-// TODO (ping tracking): fill the stat lines in profile.html from users/{uid}. Plan:
-//   - stat-days:     whole days since profile.createdAt (a Firestore Timestamp: .toDate())
-//   - stat-distance: profile.totalDistanceKm shown as "X km (Y mi)", miles = km * 0.621
-//   - stat-pings:    profile.pingsSent (failed pings count here but added 0 km)
-// Stub: leaves the lines blank.
-function renderStats(profile) {}
+// Fill the stat lines in profile.html from users/{uid}. Flask keeps the counters up to date
+// (record_user_ping() in backend.py); this only displays them, as of page load.
+//   - stat-days:     whole days since sign-up (createdAt is a Firestore Timestamp)
+//   - stat-distance: totalDistanceKm as "X km (Y mi)"; miles use the same 0.621 as search results
+//   - stat-pings:    pingsSent (failed pings count here but added 0 km)
+// Missing values show as 0 rather than "undefined".
+function renderStats(profile) {
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    const created = profile.createdAt?.toDate?.();
+    const days = created ? Math.max(0, Math.floor((Date.now() - created) / MS_PER_DAY)) : 0;
+    const km = Math.round(profile.totalDistanceKm || 0);
+    const miles = Math.round(km * 0.621);
+
+    document.getElementById("stat-days").textContent = days.toLocaleString();
+    document.getElementById("stat-distance").textContent =
+        `${km.toLocaleString()} km (${miles.toLocaleString()} mi)`;
+    document.getElementById("stat-pings").textContent = (profile.pingsSent || 0).toLocaleString();
+}
 
 resendBtn.addEventListener("click", async () => {
     try {
