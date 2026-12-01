@@ -1,53 +1,124 @@
 """
 YOU MUST DO BELOW STEPS TO RUN THIS APP, THEN RUN THE CODE!!!
- 
-Setup:  pip install -r Requirements.txt
+
+Setup:  pip install -r requirements.txt
 Run:    python backend.py
 Open:   http://127.0.0.1:5000
+
+On Google App Engine, gunicorn imports `app` from this file instead (see app.yaml).
 """
+import ipaddress
 import os
+import posixpath
 import re
 import socket
 import time
 
 import requests
-from flask import Flask, jsonify, request, send_from_directory
-from ping3 import ping
+from flask import Flask, abort, jsonify, request, send_from_directory
 from openai import OpenAI
 from dotenv import load_dotenv
 import firebase_admin
 from firebase_admin import auth, credentials, firestore
 
+# ---- Settings ----------------------------------------------------------------
+# Locally, settings come from .env. On App Engine there is no .env (load_dotenv() then
+# does nothing): non-secret settings come from env_variables in app.yaml, and the
+# OpenAI key comes from Secret Manager.
 load_dotenv()
 
-app = Flask(__name__, static_folder=".", static_url_path="")
+# App Engine Standard sets GAE_ENV=standard; it's unset on a laptop.
+ON_APP_ENGINE = os.environ.get("GAE_ENV") == "standard"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# static_folder=None turns off Flask's automatic file serving, which would hand out
+# every file in the project folder (including .env and backend.py). The routes
+# below serve only the files the pages need.
+app = Flask(__name__, static_folder=None)
+
+_openai_key = None   # cached after the first successful Secret Manager read
+
+
+def get_openai_key():
+    """Return the OpenAI API key, or None if there isn't one.
+
+    Locally: OPENAI_API_KEY from .env (or the environment).
+    On App Engine: the latest version of the Secret Manager secret named in
+    OPENAI_SECRET_NAME, read once and cached.
+    """
+    global _openai_key
+    key = os.environ.get("OPENAI_API_KEY")
+    if key:
+        return key
+    if _openai_key:
+        return _openai_key
+    if ON_APP_ENGINE:
+        try:
+            # Imported here so local runs never need the Secret Manager library.
+            from google.cloud import secretmanager
+            name = (f"projects/{os.environ['GOOGLE_CLOUD_PROJECT']}/secrets/"
+                    f"{os.environ['OPENAI_SECRET_NAME']}/versions/latest")
+            response = secretmanager.SecretManagerServiceClient().access_secret_version(name=name)
+            _openai_key = response.payload.data.decode("utf-8").strip()
+            return _openai_key
+        except Exception:
+            app.logger.exception("Couldn't read the OpenAI key from Secret Manager.")
+    app.logger.warning("No OpenAI key: set OPENAI_API_KEY in .env (local) or the "
+                       "Secret Manager secret (App Engine). /chat will return 503.")
+    return None
+
 
 # ---- Firebase Admin SDK ----------------------------------------------------
 # Flask, not the browser, writes ping counters. The Admin SDK bypasses
 # firestore.rules, which is why the rules can deny those writes to every client.
 #
-# The service account key IS a secret (full admin access to the project), unlike
+# Locally: the service account key IS a secret (full admin access to the project), unlike
 # the web apiKey in js/firebase.js. It stays out of Git (see .gitignore).
 # Get one from Firebase console > Project settings > Service accounts > Generate new
 # private key, and set its path as FIREBASE_SERVICE_ACCOUNT_PATH in .env (see .env.example).
 #
-# If it's missing, log why and keep db = None: lookups still work, pings just aren't saved.
+# If neither setup works, log why and keep db = None: lookups still work, pings just aren't saved.
 db = None
 key_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
-if not key_path or not os.path.isfile(key_path):
-    app.logger.error("Firebase Admin not configured: FIREBASE_SERVICE_ACCOUNT_PATH in .env "
-                     "is missing or wrong (see .env.example). Pings won't be saved.")
-else:
-    try:
+try:
+    if key_path and os.path.isfile(key_path):
         firebase_admin.initialize_app(credentials.Certificate(key_path))
         db = firestore.client()
-    except Exception:
-        app.logger.exception("Firebase Admin failed to start; pings won't be saved.")
+    elif ON_APP_ENGINE:
+        # No key file in the cloud: this uses App Engine's built-in service account
+        # (Application Default Credentials). projectId is required because App Engine's
+        # own project (searchbook-cs310-515614) is not the Firebase project
+        # (searchbook-cs310). Both verify_id_token and firestore.client() use it.
+        firebase_admin.initialize_app(options={"projectId": os.environ["FIREBASE_PROJECT_ID"]})
+        db = firestore.client()
+    else:
+        app.logger.error("Firebase Admin not configured: FIREBASE_SERVICE_ACCOUNT_PATH in .env "
+                         "is missing or wrong (see .env.example). Pings won't be saved.")
+except Exception:
+    db = None
+    app.logger.exception("Firebase Admin failed to start; pings won't be saved.")
 
 FIBER_KM_PER_MS = 200 # Speed of Fiber optic
 
-client = OpenAI()
+# Built on the first /chat request (see get_openai_client), so the rest of the site
+# starts and works even without an OpenAI key.
+_openai_client = None
 CHAT_MODEL = "gpt-6-luna"
+
+
+def get_openai_client():
+    """Return the OpenAI client, creating it the first time. None if there's no key.
+
+    Two threads could both create it at the same moment; that only builds one
+    extra client, so no lock is needed.
+    """
+    global _openai_client
+    if _openai_client is None:
+        key = get_openai_key()
+        if key:
+            _openai_client = OpenAI(api_key=key)
+    return _openai_client
 
 SYSTEM_PROMPT = """You are the operator for SearchBook, a Telephone & Packet Directory
 website that looks up a domain's IP address, the physical location of its server,
@@ -67,9 +138,31 @@ def clean_domain(text):
     return re.split(r"[/:?#]", text)[0]
 
 
+# ---- Static files ------------------------------------------------------------
+# Only these are served. Everything else (.env, secrets/, backend.py, app.yaml,
+# requirements.txt, tests/, ...) gets a 404.
+STATIC_FOLDERS = ("js", "styles", "images", "web_src")
+STATIC_ROOT_FILES = ("index.html", "JavaScript.js")
+
+
 @app.route("/")
 def home():
-    return send_from_directory(".", "index.html")
+    return send_from_directory(BASE_DIR, "index.html")
+
+
+@app.route("/<path:path>")
+def static_file(path):
+    """Serve an allowed file. Flask's other routes (/lookup, /chat, ...) match first."""
+    # Reject "..", "." and backslashes before checking the allowlist. send_from_directory
+    # only blocks paths that leave the project folder, so "js/../.env" would otherwise
+    # pass the "js" check and then resolve to the project's .env file.
+    if "\\" in path or posixpath.normpath(path) != path:
+        abort(404)
+    folder = path.split("/", 1)[0]
+    if path in STATIC_ROOT_FILES or (folder in STATIC_FOLDERS and "/" in path):
+        # send_from_directory 404s on missing files.
+        return send_from_directory(BASE_DIR, path)
+    abort(404)
 
 
 # ---- Per-user ping tracking + leaderboard ----------------------------------
@@ -128,6 +221,24 @@ def record_user_ping(uid, fiber_km):
     batch.commit()
 
 
+def tcp_rtt_ms(ip):
+    """Round-trip time to ip in ms (2 decimals), or None if it can't be reached.
+
+    App Engine blocks ICMP, so instead of a real ping this times a TCP connection to
+    port 443, then port 80. A TCP handshake takes about one round trip (SYN out,
+    SYN-ACK back), so this approximates the ICMP ping time.
+    """
+    for port in (443, 80):
+        try:
+            start = time.perf_counter()
+            with socket.create_connection((ip, port), timeout=3):
+                elapsed_ms = (time.perf_counter() - start) * 1000
+            return round(elapsed_ms, 2)
+        except OSError:
+            continue
+    return None
+
+
 @app.route("/lookup")
 def lookup():
     start = time.perf_counter()
@@ -142,13 +253,12 @@ def lookup():
     except socket.gaierror:
         return jsonify(error=f"Couldn't find '{domain}'. Check the spelling."), 404
 
-    # 2. Ping
-    rtt_ms = ping(ip, timeout=10, unit="ms")
+    # 2. Ping (timed with a TCP connection, see tcp_rtt_ms)
+    rtt_ms = tcp_rtt_ms(ip)
     if not rtt_ms:
         rtt_ms = None
         fiber_km = None
     else:
-        rtt_ms = round(rtt_ms, 2)
         fiber_km = round(rtt_ms / 2 * FIBER_KM_PER_MS)
 
     # 3. Server location
@@ -218,6 +328,40 @@ def leaderboard():
     return jsonify(sort=sort, entries=top, totals=totals)
 
 
+@app.route("/api/client-geo")
+def client_geo():
+    """Approximate location of the visitor, for the Stats page (js/netstats.js).
+
+    The visitor's IP is passed to ip-api on purpose: this request comes from our
+    server, so on App Engine ip-api would otherwise locate Google's server instead
+    of the visitor.
+    """
+    # App Engine's front end puts the visitor's IP first in X-Forwarded-For.
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    client_ip = forwarded.split(",")[0].strip() or request.remote_addr
+
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return jsonify(error="Couldn't tell where you're connecting from."), 400
+
+    # A private or loopback address (a local run sees 127.0.0.1) means the visitor is
+    # on this machine's network. Asking ip-api with no IP makes it locate this
+    # machine's public IP, which locally is the user's real location.
+    target = "" if (ip.is_private or ip.is_loopback) else str(ip)
+    try:
+        data = requests.get(f"http://ip-api.com/json/{target}",
+                            params={"fields": "status,message,lat,lon,city,country"},
+                            timeout=5).json()
+    except (requests.RequestException, ValueError):
+        return jsonify(error="The location service is unavailable right now."), 502
+    if data.get("status") != "success":
+        return jsonify(error="Couldn't find your location."), 502
+
+    return jsonify(status="success", lat=data.get("lat"), lon=data.get("lon"),
+                   city=data.get("city"), country=data.get("country"))
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
     data = request.get_json(silent=True) or {}
@@ -234,7 +378,10 @@ def chat():
         return jsonify(error="Send a message first."), 400
 
     #create chat bot
- 
+    client = get_openai_client()
+    if client is None:
+        return jsonify(error="The operator is unavailable right now."), 503
+
     try:
         response = client.chat.completions.create(
             model=CHAT_MODEL,
@@ -249,5 +396,7 @@ def chat():
 
  
 
+# Local runs only (python backend.py). Debug mode never runs on App Engine: gunicorn
+# imports `app` from this module, so __name__ isn't "__main__" and this block is skipped.
 if __name__ == "__main__":
     app.run(debug=True)

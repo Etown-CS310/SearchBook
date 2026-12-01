@@ -13,7 +13,7 @@ export const FIBER_KM_PER_MS = 200;   // light in fiber travels ~200 km per ms (
 export const MIN_DISTANCE_KM = 50;    // below this the overhead factor is meaningless
 
 const EARTH_RADIUS_KM = 6371;
-const USER_LOCATION_URL = "http://ip-api.com/json/?fields=status,lat,lon,city,country";
+const USER_LOCATION_URL = "/api/client-geo";
 
 // ---------- Pure metric functions ----------
 
@@ -162,9 +162,9 @@ export async function measureRegion(region, onSample = () => {}) {
     return { samples, failed };
 }
 
-// Approximate user location from their public IP (same ip-api.com service
-// backend.py uses for servers). Returns { lat, lon, city, country } or null.
-// Note: ip-api's free tier is HTTP only, so this fails if the site is served over HTTPS.
+// Approximate user location from their public IP. Flask's /api/client-geo asks
+// ip-api.com on our behalf (ip-api's free tier is HTTP only, which an HTTPS page
+// can't call directly). Returns { lat, lon, city, country } or null.
 export async function getUserLocation() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);

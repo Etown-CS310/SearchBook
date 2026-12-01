@@ -1,0 +1,43 @@
+# Files that `gcloud app deploy` must NOT upload to App Engine.
+#
+# gcloud uploads from the folder on disk, not from git, so .gitignore does not protect
+# anything here. Every local-only or secret file has to be listed in this file too.
+# Check what will be uploaded with: gcloud meta list-files-for-upload
+#
+# Must stay uploaded: backend.py, requirements.txt, app.yaml, index.html,
+# JavaScript.js, js/, styles/, images/, web_src/
+
+# This file and git's own files
+.gcloudignore
+.git/
+.gitignore
+
+# Secrets: the OpenAI key and the Firebase service account key
+# (App Engine uses Secret Manager and its own service account instead)
+.env
+.env.*
+secrets/
+
+# Python caches and local virtual environments
+__pycache__/
+*.pyc
+venv/
+.venv/
+env/
+
+# Tests and database setup scripts, which aren't part of the running site
+tests/
+data_src/
+
+# Documentation
+*.md
+
+# Firebase CLI config, used only to deploy firestore.rules from a laptop
+.firebaserc
+firebase.json
+firestore.rules
+firestore.indexes.json
+
+# Editor settings
+.vscode/
+.idea/

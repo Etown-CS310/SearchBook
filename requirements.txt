@@ -1,0 +1,7 @@
+flask
+requests
+openai
+python-dotenv
+firebase-admin
+gunicorn==27.0.1
+google-cloud-secret-manager==2.32.0

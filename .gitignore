@@ -1,6 +1,10 @@
 .env
 *.db
 
+# Python bytecode caches, created whenever backend.py is imported
+__pycache__/
+*.pyc
+
 # Firebase service account keys give FULL ADMIN access to the project (unlike the public
 # web apiKey in js/firebase.js). Never commit them. The first pattern is Firebase's own filename.
 *-firebase-adminsdk-*.json

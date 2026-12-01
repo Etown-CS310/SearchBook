@@ -15,11 +15,11 @@ features are, specifically for users who are not familiar with networking terms.
 
 In order to build this project you first have to install:
 
--   pip install -r Requirements.txt
+-   pip install -r requirements.txt
 
 This command should work for Windows. For MAC/Linux use:
 
--   python3 pip install -r Requirements.txt
+-   python3 pip install -r requirements.txt
 
 There should also be an .env file that contains the API Key and Firebase login 
 information to be able to run this locally.
@@ -47,7 +47,7 @@ Copy `.env.example` to `.env` and fill in:
 
 | Variable | Where it comes from |
 | --- | --- |
-| `OPENAI_API_KEY` | OpenAI dashboard. The server won't start without it. |
+| `OPENAI_API_KEY` | OpenAI dashboard. Without it the site still runs, but the Operator chat returns `503`. |
 | `FIREBASE_SERVICE_ACCOUNT_PATH` | Firebase console > Project settings > Service accounts > **Generate new private key**. Save the JSON in a `secrets/` folder in the project and put its path here, e.g. `secrets/searchbook-cs310-firebase-adminsdk-xxxx.json`. |
 
 The service account key is a **secret** (full admin access to the project). `.gitignore`
@@ -131,21 +131,23 @@ firebase deploy --only firestore:rules     # publish firestore.rules
  
 SearchBook has three kinds of "endpoints":
  
-1. **Flask routes** in `backend.py`, called by our own pages (`/chat`, `/lookup` and `/leaderboard`).
+1. **Flask routes** in `backend.py`, called by our own pages (`/chat`, `/lookup`,
+   `/leaderboard` and `/api/client-geo`).
 2. **Firebase calls** made straight from the browser by `js/signup.js` and `js/login.js`.
    There is no Flask route for accounts: the Firebase SDK talks to Google's servers, so
    those "endpoints" are SDK function calls instead of URLs.
 3. **Outside servers** that the Stats page (`js/netstats.js` and `js/regions.js`) queries
    or times from the visitor's browser.
-Flask runs at `http://localhost:5000` and every Flask route returns JSON. Errors always
-look like `{"error": "message"}`.
+Locally, Flask runs at `http://localhost:5000`; on Google App Engine it runs behind
+gunicorn (see `app.yaml`). Every Flask route returns JSON. Errors always look like
+`{"error": "message"}`.
  
 | Method and URL | Called from | Purpose |
 | --- | --- | --- |
 | Firebase SDK calls (no URL) | `js/signup.js` | Create an account and reserve a username |
 | Firebase SDK calls (no URL) | `js/login.js` | Log in with email and password or Google |
 | `POST /chat` | `js/chat.js` | Ask the Operator chatbot a question |
-| `GET http://ip-api.com/json/` | `js/netstats.js` | Find the visitor's approximate location |
+| `GET /api/client-geo` | `js/netstats.js` | Find the visitor's approximate location |
 | `GET <regional test URL>` (5 servers) | `js/netstats.js`, `js/regions.js` | Time a round trip to each region |
 | `GET /lookup` | `JavaScript.js` | Look up a domain (the main search) |
 | `GET /leaderboard` | `js/leaderboard.js` | Get the top callers and the combined totals |
@@ -320,9 +322,12 @@ the page reloads.
 | `200` | The chatbot answered | `{"reply": "..."}` |
 | `400` | `messages` is missing or empty, the last message isn't from the `user`, or the body isn't valid JSON | `{"error": "Send a message first."}` |
 | `502` | The request to OpenAI failed | `{"error": "The operator is unavailable. Try again shortly."}` |
+| `503` | No OpenAI key is configured | `{"error": "The operator is unavailable right now."}` |
 | `500` | Not handled yet: a `messages` value that isn't a list of objects (for example a plain string) isn't validated, so Flask returns its default error page | HTML, not JSON |
  
-**Setup note:** needs `OPENAI_API_KEY` in `.env`; the server will not start without it.
+**Setup note:** locally the key comes from `OPENAI_API_KEY` in `.env`; on App Engine it
+comes from the Secret Manager secret `openai-api-key`. Without a key, only `/chat` fails
+(`503`); the rest of the site works.
  
 ---
  
@@ -330,15 +335,22 @@ the page reloads.
  
 **Purpose:** Measures round-trip time to each test region, then turns the raw timings into
 the numbers shown on the Stats page (median, jitter, distance, and how much slower the
-connection is than light in fiber could possibly be). It makes no Flask requests. The page
-itself is drawn by `js/stats-page.js`.
+connection is than light in fiber could possibly be). Its only Flask request is
+`/api/client-geo`. The page itself is drawn by `js/stats-page.js`.
  
-#### Outside request: `GET http://ip-api.com/json/?fields=status,lat,lon,city,country`
+#### Flask request: `GET /api/client-geo`
  
 Called by `getUserLocation()` to guess where the visitor is from their public IP, so the
-distance to each region can be calculated.
+distance to each region can be calculated. Flask asks ip-api.com on the browser's behalf,
+because ip-api's free plan is HTTP only and an HTTPS page can't call it directly.
  
-- **Parameters:** none from the caller. The `fields` list in the URL is fixed.
+Flask takes the visitor's IP from the first entry of the `X-Forwarded-For` header (set by
+App Engine), or from the connection itself, and passes it to ip-api; otherwise ip-api would
+locate Google's server instead of the visitor. When that IP is private or loopback (a local
+run sees `127.0.0.1`), Flask asks ip-api with no IP, so it locates the machine's own public
+IP, which locally is the user's real location.
+ 
+- **Parameters:** none.
 - **Example response, `200 OK`** (illustrative values):
 ```json
 {
@@ -350,14 +362,15 @@ distance to each region can be calculated.
 }
 ```
  
-| Result | What the app does |
-| --- | --- |
-| `200` with `"status": "success"` | Returns `{ lat, lon, city, country }` |
-| `200` with any other `status`, a network error, or no answer within 5 seconds | Returns `null`; distance and overhead columns show as unavailable |
-| `429` (ip-api's free plan allows about 45 requests per minute per IP) | Treated like any other failure: returns `null` |
+| Status | When | Body |
+| --- | --- | --- |
+| `200` | ip-api found a location | The object above |
+| `400` | The visitor's IP couldn't be read | `{"error": "Couldn't tell where you're connecting from."}` |
+| `502` | ip-api failed, didn't answer within 5 seconds, or couldn't place the IP (including its rate limit of about 45 requests per minute per server IP) | `{"error": "..."}` |
  
-The free ip-api plan is **HTTP only**, so this request fails if the site is ever served
-over HTTPS.
+`getUserLocation()` returns `{ lat, lon, city, country }` on a `200`. Any error, network
+failure, or no answer within 5 seconds returns `null`, and the distance and overhead
+columns show as unavailable.
  
 #### Functions this module exports
  
@@ -372,7 +385,7 @@ over HTTPS.
 | `summarizeRegion(region, measurement, userLoc)` | object (below) | `userLoc` may be `null` |
 | `timeOneRequest(url, { noCors })` | milliseconds, or `null` | `null` means the sample failed |
 | `measureRegion(region, onSample)` | `{ samples, failed }` | Sends 11 requests one after another and discards the first (warm-up) |
-| `getUserLocation()` | `{ lat, lon, city, country }`, or `null` | The outside request above |
+| `getUserLocation()` | `{ lat, lon, city, country }`, or `null` | The `/api/client-geo` request above |
  
 Settings: `SAMPLE_COUNT = 11`, `WARMUP_SAMPLES = 1`, `TIMEOUT_MS = 5000`,
 `FIBER_KM_PER_MS = 200`, `MIN_DISTANCE_KM = 50`.
@@ -409,11 +422,15 @@ and sends no requests itself; `measureRegion()` in `js/netstats.js` does the tim
  
 | `id` | Region | Server location | CORS mode |
 | --- | --- | --- | --- |
-| `NE` | US Northeast | Google `us-east4`, Ashburn, VA | normal |
-| `SE` | US Southeast | Google `us-east1`, Moncks Corner, SC | normal |
-| `EU` | Europe | Google `europe-west3`, Frankfurt, DE | normal |
+| `NE` | US Northeast | AWS `us-east-1`, Ashburn, VA | normal |
+| `SE` | US Southeast | Vultr, Atlanta, GA | `no-cors` |
+| `EU` | Europe | AWS `eu-central-1`, Frankfurt, DE | normal |
 | `CN` | China | AWS `cn-north-1`, Beijing | `no-cors` |
-| `BR` | Brazil | Google `southamerica-east1`, Osasco (Sao Paulo), BR | normal |
+| `BR` | Brazil | AWS `sa-east-1`, Sao Paulo, BR | normal |
+ 
+The AWS regions use DynamoDB's `/ping` health check, which sends
+`Access-Control-Allow-Origin: *`. AWS has no Southeast US region, so `SE` uses Vultr's
+Atlanta ping page, which sends no CORS header and therefore runs in `no-cors` mode.
  
 Each region entry has this shape:
  
@@ -421,7 +438,7 @@ Each region entry has this shape:
 {
   "id": "NE",
   "name": "US Northeast",
-  "url": "https://us-east4-5tkroniexa-uk.a.run.app/api/ping",
+  "url": "https://dynamodb.us-east-1.amazonaws.com/ping",
   "lat": 39.0438,
   "lon": -77.4874,
   "noCors": false
@@ -432,21 +449,21 @@ Each region entry has this shape:
 body. The `_sb` value and `cache: "no-store"` make sure no cache answers instead of the
 server. Each region is hit 11 times in a row, and each request is cancelled after 5 seconds.
  
-**Response:** the body is ignored (the Google test servers return a tiny body naming the
-region); only the time until the response headers arrive is recorded.
+**Response:** the body is ignored; only the time until the response headers arrive is
+recorded.
  
 **Status codes:**
  
 | Result | Counted as |
 | --- | --- |
-| `2xx` from `NE`, `SE`, `EU`, `BR` | A good sample (time in ms) |
+| `2xx` from `NE`, `EU`, `BR` | A good sample (time in ms) |
 | Non-`2xx` from those regions | A failed sample |
-| Any reply from `CN` | A good sample. `CN` uses `no-cors`, so the status is hidden (always reported as `0`) and even an error page counts as a reply |
+| Any reply from `SE` or `CN` | A good sample. These use `no-cors`, so the status is hidden (always reported as `0`) and even an error page counts as a reply |
 | Timeout (over 5000 ms), network error, or blocked by CORS | A failed sample |
  
 Traffic into mainland China often crosses the Great Firewall, so slow or failed samples
-for `CN` are expected. If a Google URL stops working, the current list is at
-`https://global.gcping.com/api/endpoints`.
+for `CN` are expected. Some networks can't reach Brazilian IP ranges at all; `BR` then
+shows as unreachable, which is a real result for that connection.
  
 ---
  
@@ -457,6 +474,12 @@ here. It is called by `JavaScript.js` on the home page.
  
 **Purpose:** Looks up a domain: its IP address, where the server is, how long a ping took,
 and roughly how far the signal traveled through fiber.
+
+**How the "ping" is measured:** App Engine blocks ICMP (the real `ping`), so Flask times a
+TCP connection to the server instead: port 443, then port 80, with a 3-second limit each.
+A TCP handshake takes about one round trip, so this approximates a ping. The timing starts
+from wherever Flask runs: your computer locally, Google's `us-east4` servers (Northern
+Virginia) when deployed.
  
 **Request:** `GET /lookup?domain=example.com`
  
@@ -493,8 +516,8 @@ failed save is only logged, so it never changes the response.
  
 `fiber_km` is `round(ping_ms / 2 * 200)`: half the round trip, times 200 km per millisecond
 (the speed of light in fiber). It is an upper-bound estimate because routers add delay.
-`ping_ms`, `fiber_km` and `fiber_miles` are `null` when the server does not answer a ping
-(many block them). `city`, `region`, `country`, `isp`, `lat` and `lon` are `null` if the
+`ping_ms`, `fiber_km` and `fiber_miles` are `null` when the server accepts no connection
+on port 443 or 80 within 3 seconds each. `city`, `region`, `country`, `isp`, `lat` and `lon` are `null` if the
 location lookup fails. `lookup_time_ms` is how long the whole request took on the server.
  
 **Status codes:**
@@ -505,8 +528,10 @@ location lookup fails. `lookup_time_ms` is how long the whole request took on th
 | `400` | `domain` is missing or empty | `{"error": "Please enter a domain."}` |
 | `404` | The domain does not resolve in DNS | `{"error": "Couldn't find 'examp1e.com'. Check the spelling."}` |
  
-`GET /` returns `index.html`. Flask is also set up to serve every other file in the project
-folder as a static file (for example `/web_src/login.html` and `/js/chat.js`).
+`GET /` returns `index.html`. Flask also serves the static files the pages need, and only
+those: `/index.html`, `/JavaScript.js`, and anything under `/js/`, `/styles/`, `/images/`
+and `/web_src/` (for example `/web_src/login.html` and `/js/chat.js`). Every other path,
+including `.env`, `secrets/`, `backend.py` and `tests/`, returns `404`.
 
 ---
 
@@ -545,7 +570,7 @@ never included. The page shows distance as km and miles (km x 0.621).
 | --- | --- | --- |
 | `200` | Always when the database is reachable, even with no users yet | The object above |
 | `400` | `sort` is anything other than `pings` or `distance` | `{"error": "sort must be 'pings' or 'distance'."}` |
-| `503` | Firebase Admin isn't configured (`FIREBASE_SERVICE_ACCOUNT_PATH` missing) or Firestore couldn't be read | `{"error": "The leaderboard is unavailable right now."}` |
+| `503` | Firebase Admin isn't configured (locally, `FIREBASE_SERVICE_ACCOUNT_PATH` missing) or Firestore couldn't be read | `{"error": "The leaderboard is unavailable right now."}` |
 
 # Authors
 

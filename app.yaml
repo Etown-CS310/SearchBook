@@ -1,0 +1,21 @@
+# Google App Engine Standard settings for SearchBook. Local runs ignore this file.
+runtime: python312  # matches the local Python version (3.12)
+
+# One worker with threads saves memory on a small F1 instance, and the threads handle
+# lookups that wait on the network. The 60 s timeout covers slow lookups, since
+# gunicorn's default is 30 s.
+entrypoint: gunicorn -b :$PORT --workers 1 --threads 8 --timeout 60 backend:app
+
+instance_class: F1  # smallest instance class, enough for this app
+
+automatic_scaling:  # App Engine starts and stops instances based on traffic
+  max_instances: 2  # never run more than 2 instances, to keep costs low
+
+env_variables:  # non-secret settings only; the OpenAI key comes from Secret Manager
+  FIREBASE_PROJECT_ID: "searchbook-cs310"  # Firebase project (not the same as the App Engine project)
+  OPENAI_SECRET_NAME: "openai-api-key"  # name of the Secret Manager secret that holds the OpenAI key
+
+handlers:  # how App Engine routes incoming requests
+  - url: /.*  # every path
+    script: auto  # hand the request to the Flask app; Flask serves everything else
+    secure: always  # redirect http to https
