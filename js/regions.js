@@ -14,13 +14,15 @@
 //                   still counts as a successful round trip.
 //
 // Endpoints:
-// - NE, SE, EU, BR use Google Cloud's public latency-test servers from gcping.com
-//   (github.com/GoogleCloudPlatform/gcping). Each /api/ping returns just the
-//   region name with Access-Control-Allow-Origin: *. Using one provider for all
-//   four keeps the comparison fair. If a URL stops working, the current list is
-//   at https://global.gcping.com/api/endpoints
-// - CN uses AWS's Beijing region health check (Google Cloud has no mainland
-//   China region). Traffic into mainland China often crosses the Great Firewall,
+// - NE, EU and BR use AWS DynamoDB's regional /ping health check. It returns a
+//   tiny body with Access-Control-Allow-Origin: *, so normal CORS mode works.
+//   (These replaced gcping.com's Google Cloud servers, which were shut down.)
+//   Some networks can't reach Brazilian IP ranges at all; BR then shows as
+//   Unreachable, which is a real result for that connection, not a bug.
+// - SE uses Vultr's Atlanta ping page, since AWS has no Southeast US region.
+//   Vultr sends no CORS header, so it runs in no-cors mode.
+// - CN uses AWS's Beijing region health check. Traffic into mainland China
+//   often crosses the Great Firewall,
 //   so slow, inconsistent or failed samples here are expected and shown as-is.
 //   It runs in no-cors mode so a missing CORS header can't hide a real reply.
 
@@ -28,22 +30,22 @@ export const REGIONS = [
     {
         id: "NE",
         name: "US Northeast",
-        url: "https://us-east4-5tkroniexa-uk.a.run.app/api/ping",
-        lat: 39.0438, lon: -77.4874, // Google us-east4, Ashburn, VA
+        url: "https://dynamodb.us-east-1.amazonaws.com/ping",
+        lat: 39.0438, lon: -77.4874, // AWS us-east-1, Ashburn, VA
         noCors: false,
     },
     {
         id: "SE",
         name: "US Southeast",
-        url: "https://us-east1-5tkroniexa-ue.a.run.app/api/ping",
-        lat: 33.1960, lon: -80.0131, // Google us-east1, Moncks Corner, SC
-        noCors: false,
+        url: "https://ga-us-ping.vultr.com/",
+        lat: 33.7490, lon: -84.3880, // Vultr Atlanta, GA
+        noCors: true,
     },
     {
         id: "EU",
         name: "Europe",
-        url: "https://europe-west3-5tkroniexa-ey.a.run.app/api/ping",
-        lat: 50.1109, lon: 8.6821, // Google europe-west3, Frankfurt, DE
+        url: "https://dynamodb.eu-central-1.amazonaws.com/ping",
+        lat: 50.1109, lon: 8.6821, // AWS eu-central-1, Frankfurt, DE
         noCors: false,
     },
     {
@@ -56,8 +58,8 @@ export const REGIONS = [
     {
         id: "BR",
         name: "Brazil",
-        url: "https://southamerica-east1-5tkroniexa-rj.a.run.app/api/ping",
-        lat: -23.5329, lon: -46.7917, // Google southamerica-east1, Osasco (São Paulo), BR
+        url: "https://dynamodb.sa-east-1.amazonaws.com/ping",
+        lat: -23.5505, lon: -46.6333, // AWS sa-east-1, São Paulo, BR
         noCors: false,
     },
 ];
